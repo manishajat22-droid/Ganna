@@ -14,51 +14,55 @@ jobs:
   build:
     name: Build Android APK
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
-      # 1. Checkout Repository
-      - name: Checkout Code
+      # 1. Checkout
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Setup Node.js
+      # 2. Node.js
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      # 3. Install Dependencies
-      - name: Install Dependencies
-        run: |
-          npm install --legacy-peer-deps
-          npm install --no-save --legacy-peer-deps @capacitor/cli@^7 @capacitor/core@^7 @capacitor/android@^7
-
-      # 4. Setup Java
-      - name: Setup Java JDK
+      # 3. Java
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
 
-      # 5. Setup Android SDK
+      # 4. Android SDK
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      # 6. Install Android SDK Packages
-      - name: Install SDK Packages
+      # 5. Install SDK Packages
+      - name: Install Android SDK Packages
         run: |
-          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          yes | sdkmanager --licenses
+          sdkmanager --install "platform-tools"
+          sdkmanager --install "platforms;android-35"
+          sdkmanager --install "build-tools;35.0.0"
+
+      # 6. Install Project Dependencies
+      - name: Install Dependencies
+        run: |
+          npm install --legacy-peer-deps
+          npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
 
       # 7. Build Web App
       - name: Build Web App
         run: npm run build
 
-      # 8. Check Capacitor Config
+      # 8. Check Capacitor
       - name: Check Capacitor
         run: |
           npx cap --version
           ls -la
 
-      # 9. Add Android Platform if Missing
+      # 9. Add Android Platform
       - name: Add Android Platform
         run: |
           if [ ! -d "android" ]; then
@@ -69,8 +73,8 @@ jobs:
       - name: Sync Android
         run: npx cap sync android
 
-      # 11. Build Debug APK
-      - name: Build APK
+      # 11. Build APK
+      - name: Build Debug APK
         run: |
           cd android
           chmod +x gradlew
@@ -83,4 +87,5 @@ jobs:
           name: Ganna-Music-Player-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-          
+          retention-days: 7
+
