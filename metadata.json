@@ -1,0 +1,6 @@
+{
+  "name": "Madhur",
+  "description": "Soft, melodious female-voiced Hindi songs in a calm, name-only listening interface.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
