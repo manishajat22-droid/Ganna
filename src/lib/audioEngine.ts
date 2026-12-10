@@ -3,6 +3,10 @@ import type {
   DualBluetoothConfig,
   EqualizerConfig,
 } from '../types/song.ts';
+import {
+  getStreamCandidatesSync,
+  markBackendUnavailable,
+} from './songApi.ts';
 
 const EQ_BAND_SPECS: ReadonlyArray<{ freq: number; type: BiquadFilterType; q: number }> = [
   { freq: 60, type: 'lowshelf', q: 0.7 },
@@ -40,6 +44,10 @@ export class MadhurAudioEngine {
   private freqBins: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(64));
   private callbacks: AudioEngineCallbacks = {};
   private currentTrackId: string | null = null;
+  private currentStreamUrl: string | null = null;
+  private activeCandidates: string[] = [];
+  private candidateIndex = 0;
+  private playRequestSeq = 0;
   private masterVolume = 0.85;
 
   private eqConfig: EqualizerConfig = {
@@ -75,11 +83,14 @@ export class MadhurAudioEngine {
     );
   }
 
-  private ensurePrimaryAudio(): SinkCapableAudioElement {
+  private ensurePrimaryAudio(withCors = true): SinkCapableAudioElement {
     if (!this.primaryAudio) {
       const el = new Audio() as SinkCapableAudioElement;
-      el.crossOrigin = 'anonymous';
+      if (withCors) {
+        el.crossOrigin = 'anonymous';
+      }
       el.preload = 'auto';
+      el.setAttribute('playsinline', 'true');
       el.volume = this.computeEffectiveVolume(this.dualConfig.volume1);
 
       el.addEventListener('loadedmetadata', () => {
@@ -103,8 +114,24 @@ export class MadhurAudioEngine {
 
       el.addEventListener('error', () => {
         if (!el.getAttribute('src')) return;
+        const failedSrc = el.getAttribute('src') || '';
+        if (failedSrc.startsWith('/api/stream/')) {
+          markBackendUnavailable();
+        }
+        // Automatically fail over to the next stream host before surfacing any error
+        if (this.candidateIndex + 1 < this.activeCandidates.length) {
+          this.candidateIndex++;
+          const nextUrl = this.activeCandidates[this.candidateIndex];
+          this.currentStreamUrl = nextUrl;
+          el.src = nextUrl;
+          el.load();
+          void el.play().catch(() => {
+            // Next error handler or playTrack catch will handle it
+          });
+          return;
+        }
         this.pauseSecondary();
-        this.callbacks.onError?.('Gaana load nahi ho saka. Dobara koshish karein.');
+        this.callbacks.onError?.('Gaana load nahi ho saka. Internet check karke dobara tap karein.');
       });
 
       this.primaryAudio = el;
@@ -117,6 +144,7 @@ export class MadhurAudioEngine {
       const el = new Audio() as SinkCapableAudioElement;
       el.crossOrigin = 'anonymous';
       el.preload = 'auto';
+      el.setAttribute('playsinline', 'true');
       el.volume = this.computeEffectiveVolume(this.dualConfig.volume2);
       this.secondaryAudio = el;
     }
@@ -136,11 +164,21 @@ export class MadhurAudioEngine {
   }
 
   private ensureAnalyserGraph(el: SinkCapableAudioElement): void {
-    // Only connect primary AudioContext analyser when not using a custom sinkId
-    // (because MediaElementSource routes through AudioContext's sink rather than el.setSinkId)
-    if (this.dualConfig.enabled || (this.dualConfig.device1Id && this.dualConfig.device1Id !== 'default')) {
+    // Keep direct native <audio> playback by default so Android APK WebView,
+    // lockscreen background play, and Dual Bluetooth never get silenced by AudioContext.
+    // Attach the 5-band Web Audio DSP graph as soon as the user enables Equalizer.
+    if (!this.eqConfig.enabled) {
       return;
     }
+    if (
+      this.dualConfig.enabled ||
+      (this.dualConfig.device1Id && this.dualConfig.device1Id !== 'default')
+    ) {
+      return;
+    }
+    // If element doesn't have CORS enabled (fallback mode), don't attach Web Audio
+    if (!el.crossOrigin) return;
+
     try {
       if (!this.ctx) {
         const AudioCtx =
@@ -254,7 +292,9 @@ export class MadhurAudioEngine {
     }
   }
 
-  public async enumerateOutputDevices(requestPermissionIfNeeded = false): Promise<AudioOutputDevice[]> {
+  public async enumerateOutputDevices(
+    requestPermissionIfNeeded = false,
+  ): Promise<AudioOutputDevice[]> {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
       return [];
     }
@@ -314,8 +354,12 @@ export class MadhurAudioEngine {
     primary.volume = this.computeEffectiveVolume(next.volume1);
     await this.applySinkToElement(primary, next.device1Id);
 
-    // If AudioContext was attached to primary, keep its sink synced when possible
-    if (this.ctx && 'setSinkId' in this.ctx && typeof (this.ctx as unknown as { setSinkId?: (id: string) => Promise<void> }).setSinkId === 'function') {
+    if (
+      this.ctx &&
+      'setSinkId' in this.ctx &&
+      typeof (this.ctx as unknown as { setSinkId?: (id: string) => Promise<void> }).setSinkId ===
+        'function'
+    ) {
       try {
         await (this.ctx as unknown as { setSinkId: (id: string) => Promise<void> }).setSinkId(
           next.device1Id || '',
@@ -338,8 +382,6 @@ export class MadhurAudioEngine {
       this.stopSyncMonitor();
     }
   }
-
-  private currentStreamUrl: string | null = null;
 
   private async syncAndStartSecondary(primary: SinkCapableAudioElement): Promise<void> {
     if (!this.isDualActive() || !this.currentStreamUrl) return;
@@ -421,31 +463,87 @@ export class MadhurAudioEngine {
   }
 
   public async playTrack(trackId: string, directSrc?: string): Promise<void> {
+    const seq = ++this.playRequestSeq;
     const primary = this.ensurePrimaryAudio();
     this.ensureAnalyserGraph(primary);
-    await this.applySinkToElement(primary, this.dualConfig.device1Id);
 
-    const streamUrl = directSrc || `/api/stream/${encodeURIComponent(trackId)}`;
-    if (this.currentTrackId !== trackId || primary.getAttribute('src') !== streamUrl) {
-      this.currentTrackId = trackId;
-      this.currentStreamUrl = streamUrl;
-      primary.src = streamUrl;
-      primary.currentTime = 0;
+    // Only await setSinkId if a non-default Bluetooth sink is explicitly chosen
+    // so mobile Android WebView / iOS Safari never lose the user-gesture window
+    if (this.dualConfig.device1Id && this.dualConfig.device1Id !== 'default') {
+      await this.applySinkToElement(primary, this.dualConfig.device1Id);
     }
 
-    primary.volume = this.computeEffectiveVolume(this.dualConfig.volume1);
-    await primary.play();
+    const candidates = getStreamCandidatesSync(trackId, directSrc);
+    if (seq !== this.playRequestSeq) return;
 
-    if (this.isDualActive()) {
-      await this.syncAndStartSecondary(primary);
-    } else {
-      this.pauseSecondary();
+    this.activeCandidates = candidates;
+    this.candidateIndex = 0;
+    this.currentTrackId = trackId;
+
+    let lastError: unknown = null;
+
+    for (let i = 0; i < candidates.length; i++) {
+      if (seq !== this.playRequestSeq) return;
+      this.candidateIndex = i;
+      const url = candidates[i];
+      this.currentStreamUrl = url;
+
+      try {
+        if (primary.getAttribute('src') !== url) {
+          primary.src = url;
+          primary.currentTime = 0;
+        }
+        primary.volume = this.computeEffectiveVolume(this.dualConfig.volume1);
+        if (this.ctx && this.ctx.state === 'suspended') {
+          void this.ctx.resume();
+        }
+        await primary.play();
+
+        if (this.isDualActive()) {
+          await this.syncAndStartSecondary(primary);
+        } else {
+          this.pauseSecondary();
+        }
+        return;
+      } catch (err) {
+        if (seq !== this.playRequestSeq) return;
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        if (url.startsWith('/api/stream/')) {
+          markBackendUnavailable();
+        }
+        lastError = err;
+      }
     }
+
+    // Final Android WebView CORS-free fallback if crossOrigin caused playback rejection
+    if (candidates.length > 0 && primary.crossOrigin && !this.sourceConnected) {
+      try {
+        primary.removeAttribute('crossorigin');
+        primary.crossOrigin = null;
+        const fallbackUrl = candidates[candidates.length - 1];
+        this.currentStreamUrl = fallbackUrl;
+        primary.src = fallbackUrl;
+        primary.load();
+        await primary.play();
+        return;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('Gaana load nahi ho saka. Internet check karke dobara tap karein.');
   }
 
   public async resume(): Promise<void> {
     const primary = this.ensurePrimaryAudio();
     this.ensureAnalyserGraph(primary);
+    if (this.ctx && this.ctx.state === 'suspended') {
+      void this.ctx.resume();
+    }
     await primary.play();
     if (this.isDualActive()) {
       await this.syncAndStartSecondary(primary);
@@ -471,6 +569,7 @@ export class MadhurAudioEngine {
   }
 
   public stop(): void {
+    this.playRequestSeq++;
     this.stopSyncMonitor();
     if (this.primaryAudio) {
       this.primaryAudio.pause();
@@ -483,6 +582,7 @@ export class MadhurAudioEngine {
       this.secondaryAudio.load();
     }
     this.currentTrackId = null;
+    this.currentStreamUrl = null;
   }
 
   public getCurrentTime(): number {

@@ -32,6 +32,11 @@ import {
   parseVoiceCommand,
   type BrowserSpeechRecognition,
 } from './lib/voiceCommands.ts';
+import {
+  addSongByTitle,
+  discoverMoreSongs,
+  fetchServerSongsIfAvailable,
+} from './lib/songApi.ts';
 import { NowPlayingPanel } from './components/NowPlayingPanel.tsx';
 import { NewSongModal } from './components/NewSongModal.tsx';
 import { DualBluetoothModal } from './components/DualBluetoothModal.tsx';
@@ -297,19 +302,14 @@ export default function App() {
     Boolean(dualConfig.device2Id) &&
     dualConfig.device2Id !== dualConfig.device1Id;
 
-  // Sync song list from server on mount
+  // Sync song list from Express server when running on Web (skips cleanly in Android APK)
   useEffect(() => {
     let active = true;
-    fetch('/api/songs')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (active && data?.songs && Array.isArray(data.songs) && data.songs.length > 0) {
-          setServerSongs(data.songs);
-        }
-      })
-      .catch(() => {
-        // Keep initial songs
-      });
+    void fetchServerSongsIfAvailable().then((remoteSongs) => {
+      if (active && remoteSongs && remoteSongs.length > 0) {
+        setServerSongs(remoteSongs);
+      }
+    });
     return () => {
       active = false;
     };
@@ -613,6 +613,29 @@ export default function App() {
     [currentSongId, isLoadingAudio, audioError, handleTogglePlay, playSong],
   );
 
+  // Sync Android / Bluetooth MediaSession controls & lockscreen metadata
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: currentSong.title,
+        artist: 'Madhur',
+        album: 'Madhur',
+      });
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+      navigator.mediaSession.setActionHandler('play', () => {
+        if (!isPlayingRef.current) handleTogglePlay();
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        if (isPlayingRef.current) handleTogglePlay();
+      });
+      navigator.mediaSession.setActionHandler('nexttrack', handleNext);
+      navigator.mediaSession.setActionHandler('previoustrack', handlePrev);
+    } catch {
+      // Ignore unsupported MediaSession handlers
+    }
+  }, [currentSong.title, isPlaying, handleTogglePlay, handleNext, handlePrev]);
+
   const handleSeek = useCallback((time: number) => {
     madhurAudio.seek(time);
     setCurrentTime(time);
@@ -899,16 +922,7 @@ export default function App() {
       setIsCreatingSong(true);
       setCreateError(null);
       try {
-        const res = await fetch('/api/songs/add', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title: requestedTitle }),
-        });
-        const data = await res.json();
-        if (!res.ok || !data?.song) {
-          throw new Error(data?.error || 'Gaana nahi mil saka.');
-        }
-        const added: Song = data.song;
+        const added = await addSongByTitle(requestedTitle, songsRef.current);
         setDeletedIds((prev) => prev.filter((id) => id !== added.id));
         setServerSongs((prev) => {
           const exists = prev.some((s) => s.id === added.id);
@@ -938,21 +952,17 @@ export default function App() {
     setIsDiscovering(true);
     setDiscoverError(null);
     try {
-      const res = await fetch('/api/songs/discover', {
-        method: 'POST',
-      });
-      const data = await res.json();
-      if (!res.ok || !Array.isArray(data?.songs)) {
-        throw new Error(data?.error || 'Naye gaane nahi mil sake.');
-      }
-      if (data.songs.length > 0) {
+      const freshSongs = await discoverMoreSongs(songsRef.current);
+      if (freshSongs.length > 0) {
         setServerSongs((prev) => {
           const seen = new Set(prev.map((s) => s.trackId));
-          const unique = (data.songs as Song[]).filter((s) => !seen.has(s.trackId));
+          const unique = freshSongs.filter((s) => !seen.has(s.trackId));
           return [...unique, ...prev];
         });
         setActiveTab('all');
         setSearchQuery('');
+      } else {
+        setDiscoverError('Abhi aur naye gaane nahi mile. Thodi der baad try karein.');
       }
     } catch (err: unknown) {
       setDiscoverError(
@@ -1094,38 +1104,31 @@ export default function App() {
             return true;
           }
 
-          // Not in local catalog yet — fetch real 2+ minute song online & play it!
+          // Not in local catalog yet — fetch real 2+ minute song online (works on Web & Android APK!)
           setVoiceFeedback(`"${action.query}" khoj rahe hain...`);
           showVoiceToast(`"${action.query}" khoj rahe hain...`);
           try {
-            const res = await fetch('/api/songs/add', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ title: action.query }),
-            });
-            const data = await res.json();
-            if (res.ok && data?.song) {
-              const added: Song = data.song;
-              setDeletedIds((prev) => prev.filter((id) => id !== added.id));
-              setServerSongs((prev) =>
-                prev.some((s) => s.id === added.id) ? prev : [added, ...prev],
-              );
-              setActiveTab('all');
-              setSearchQuery('');
-              const msg = `Chal raha hai: ${added.title}`;
-              setVoiceFeedback(msg);
-              showVoiceToast(msg);
-              restoreVolumeAfterListen();
-              void playSong(added);
-              window.setTimeout(() => setIsVoiceModalOpen(false), 650);
-              return true;
-            }
-            const notFoundMsg = `"${action.query}" nahi mila. Koi aur naam bolein.`;
+            const added = await addSongByTitle(action.query, songsRef.current);
+            setDeletedIds((prev) => prev.filter((id) => id !== added.id));
+            setServerSongs((prev) =>
+              prev.some((s) => s.id === added.id) ? prev : [added, ...prev],
+            );
+            setActiveTab('all');
+            setSearchQuery('');
+            const msg = `Chal raha hai: ${added.title}`;
+            setVoiceFeedback(msg);
+            showVoiceToast(msg);
+            restoreVolumeAfterListen();
+            void playSong(added);
+            window.setTimeout(() => setIsVoiceModalOpen(false), 650);
+            return true;
+          } catch (err: unknown) {
+            const notFoundMsg =
+              err instanceof Error
+                ? err.message
+                : `"${action.query}" nahi mila. Koi aur naam bolein.`;
             setVoiceError(notFoundMsg);
             showVoiceToast(notFoundMsg);
-            return false;
-          } catch {
-            setVoiceError('Gaana khojne mein samasya aayi.');
             return false;
           }
         }
